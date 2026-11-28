@@ -184,7 +184,9 @@ with col1:
 # 右侧列：所有历史错题
 with col2:
     st.header("📖 全部错题本")
-    
+    # ✨ 新增：搜索与筛选区
+    search_query = st.text_input("🔍 搜索错题内容：", placeholder="输入关键词...")
+    subject_filter = st.selectbox("筛选科目", ["全部", "数学", "英语", "物理", "化学", "语文", "生物", "历史", "地理", "政治", "未分类"])
     # ================= 1. 展示错题列表 =================
     try:
         res_all = requests.get(f"{API_URL}/api/errors", headers=headers)
@@ -193,11 +195,39 @@ with col2:
             if not all_data:
                 st.info("还没有错题，快去左侧上传吧！")
             else:
+                filtered_data = []
                 for err in all_data:
-                    with st.expander(f"【{err['subject']}】{err['text'][:20]}..."):
-                        st.write(f"**完整内容：** {err['text']}")
-                        st.write(f"**录入时间：** {err['created_at']}")
-                        st.write(f"**已复习次数：** {err['review_count']} 次")
+                    # 应用搜索和筛选条件
+                    if search_query and search_query not in err['text']:
+                        continue
+                    if subject_filter != "全部" and err['subject'] != subject_filter:
+                        continue
+                    filtered_data.append(err)
+                if not filtered_data:
+                    st.info("没有符合条件的错题，请调整搜索或筛选条件。")
+                else:
+                    for err in filtered_data:
+                        clean_title = err['text'].replace("&|&", " ").replace("$$"," ").replace("\n"," ").strip()
+                        with st.expander(f"【{err['subject']}】{clean_title[:20]}..."):
+                            st.write("**完整内容：**")
+
+                            # 判断是不是公式
+                            if "\\frac" in err['text'] or "\\sqrt" in err['text'] or "$$" in err['text']:
+                                # 1. 强行把文本里的 $ 符号全部删掉
+                                clean_text = err['text'].replace("$", "").strip()
+                                
+                                # 2. 去掉中文前缀（如果是以“化简：”开头，就只留后面的公式）
+                                if "：" in clean_text and "\\" in clean_text:
+                                    # 把冒号前面的中文删掉，只留冒号后面的
+                                    clean_text = clean_text.split("：", 1)[1].strip()
+                                    
+                                # 3. 用 st.latex 渲染
+                                st.latex(clean_text)
+                            else:
+                                # 普通文字直接展示
+                                st.write(err['text'])
+                                st.write(f"**录入时间：** {err['created_at']}")
+                                st.write(f"**已复习次数：** {err['review_count']} 次")
                         
                         # 表单提问区
                         with st.form(key=f"doubt_form_{err['id']}"):
@@ -231,12 +261,32 @@ with col2:
 
                         # 展示 AI 回答和摘录框
                         if f"ai_reply_{err['id']}" in st.session_state:
+                            display_reply = st.session_state.get(f"ai_reply_{err['id']}", locals().get('ai_answer', ''))
                             st.success("💡 AI 解答：")
-                            full_reply = st.session_state[f"ai_reply_{err['id']}"]
-                            st.markdown(full_reply)
+                            st.markdown(display_reply)
                             
                             st.markdown("---")
+
+                            st.info("💡 如果AI指出了原题的错别,你可以修正原题(保留 AI 回答不消耗额度):")
+                            new_text_input = st.text_input(
+                                "确认修正后的题目内容：", 
+                                value=err['text'], 
+                                key=f"input_fix_{err['id']}"
+                            )
                             
+                            if st.button("✅ 应用修正，更新原题", key=f"apply_fix_{err['id']}"):
+                                up_res = requests.put(
+                                        f"{API_URL}/api/errors/{err['id']}/update_text",
+                                        json={"text": new_text_input},
+                                        headers=headers,
+                                        timeout=10
+                                    )
+                                if up_res.status_code == 200:
+                                    st.toast("✅ 题目已修正！")
+                                    st.rerun() # 刷新页面，题目会被更新，AI回答依然在
+                                else:
+                                    st.error(f"❌ 修改失败: {up_res.text}")
+                                                    
                             # 选择模式
                             print_mode = st.radio(
                                 "打印时，这道题的解答部分怎么处理？",
@@ -263,8 +313,9 @@ with col2:
                                 st.session_state[f"excerpt_saved_{err['id']}"] = ""
                                 st.info("ℹ️ 已选择：将打印完整 AI 解答。")
                                 st.success("💡 解答部分将只打印摘录")
-                                with st.expander("查看完整 AI 解答"):
-                                    st.markdown(full_reply)
+                                if f"ai_reply_{err['id']}" in st.session_state:
+                                    with st.expander("查看完整 AI 解答"):
+                                        st.markdown(st.session_state[f"ai_reply_{err['id']}"])
                             
                             st.markdown("---")
                         # 删除按钮
@@ -277,30 +328,35 @@ with col2:
         st.error("无法连接到后端服务，请确保 main.py 正在运行。")
         all_data = [] # 兜底防止下面报错
 
-    # ================= 2. 导出功能 =================
-    st.markdown("---")
+# ================= 2. 导出功能（POST请求 + 网页内渲染） =================
+st.markdown("---")
 
-    if 'all_data' in locals() and all_data:
-        excerpts_list = []
-        # 检查是否有没保存的情况
-        has_missing_save = False
-        
-        for err in all_data:
-            mode = st.session_state.get(f"mode_{err['id']}", "打印完整 AI 解答")
-            saved_excerpt = st.session_state.get(f"excerpt_saved_{err['id']}", "")
-            
-            if mode == "只打印我写的摘录":
-                if not saved_excerpt:
-                    has_missing_save = True # 选了摘录模式，但没保存内容
-                else:
-                    excerpts_list.append(f"{err['id']}:{saved_excerpt}")
+# 安全兜底
+if 'all_data' not in locals():
+    all_data = []
 
-        if has_missing_save:
-            st.error("⚠️ 你选择了【只打印摘录】，但还没有点击保存。请先在上面点击【💾 保存摘录】按钮！")
+excerpts_list = []
+for err in all_data:
+    saved_excerpt = st.session_state.get(f"excerpt_saved_{err['id']}", "")
+    if saved_excerpt:
+        excerpts_list.append(f"{err['id']}:{saved_excerpt}")
+
+excerpts_str = "||".join(excerpts_list)
+import urllib.parse
+safe_excerpts = urllib.parse.quote(excerpts_str)
+
+# 👇 核心修改：用 st.button，并且用 POST 请求，带上 headers！
+if st.button("📥 生成打印版网页", type="primary", use_container_width=True):
+    try:
+        res = requests.post(
+            f"{API_URL}/api/export?excerpts={safe_excerpts}",
+            headers=headers, # 👈 必须带上 Token
+            timeout=20
+        )
+        if res.status_code == 200:
+            # 拿到 HTML 后在当前页面直接渲染
+            st.components.v1.html(res.text, height=800, scrolling=True)
         else:
-            excerpts_str = "||".join(excerpts_list)
-            import urllib.parse
-            safe_excerpts = urllib.parse.quote(excerpts_str)
-            export_url = f"{API_URL}/api/export?excerpts={safe_excerpts}"
-            
-            st.link_button("📥 点击此处在新标签页查看打印版", export_url, use_container_width=True, type="primary")
+            st.error(f"打印失败，状态码: {res.status_code}")
+    except Exception as e:
+        st.error(f"网络异常: {e}")

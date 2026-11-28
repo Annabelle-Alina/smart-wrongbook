@@ -99,6 +99,7 @@ def init_db():
     cursor.execute('''
         CREATE TABLE IF NOT EXISTS errors (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id TEXT NOT NULL,
             text TEXT NOT NULL,
             subject TEXT DEFAULT '未分类',
             created_at TEXT NOT NULL,
@@ -259,15 +260,15 @@ def read_root():
 
 # 接口：手动添加错题
 @app.post("/api/questions")
-def add_question(question: Question):
+def add_question(question: Question,current_user: str = Depends(get_current_user)):
     conn = sqlite3.connect(DB_PATH)
     cursor = conn.cursor()
     now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     
     # 直接保存文本，不需要处理图片
     cursor.execute(
-        "INSERT INTO errors (text, subject, created_at) VALUES (?, ?, ?)", 
-        (question.text, question.subject, now)
+        "INSERT INTO errors (user_id, text, subject, created_at, embedding) VALUES (?, ?, ?, ?, ?)", 
+        (current_user, question.text, question.subject, now, embedding_str)
     )
     conn.commit()
     new_id = cursor.lastrowid
@@ -280,7 +281,7 @@ def get_all_errors(current_user: str = Depends(get_current_user)):
     conn = sqlite3.connect(DB_PATH)
     conn.row_factory = sqlite3.Row  # 让结果以字典形式返回
     cursor = conn.cursor()
-    cursor.execute("SELECT * FROM errors ORDER BY created_at DESC")
+    cursor.execute("SELECT * FROM errors WHERE user_id = ? ORDER BY created_at DESC", (current_user,))
     rows = cursor.fetchall()
     conn.close()
     
@@ -291,7 +292,7 @@ from datetime import datetime, timedelta
 
 # 接口：获取今日需要复习的错题
 @app.get("/api/review/today")
-def get_today_reviews():
+def get_today_reviews(current_user: str = Depends(get_current_user)):
     conn = sqlite3.connect(DB_PATH)
     conn.row_factory = sqlite3.Row
     cursor = conn.cursor()
@@ -300,7 +301,7 @@ def get_today_reviews():
     intervals = [1, 2, 4, 7, 15, 30]
     
     # 获取所有错题
-    cursor.execute("SELECT * FROM errors")
+    cursor.execute("SELECT * FROM errors WHERE user_id = ?", (current_user,))
     all_errors = cursor.fetchall()
     conn.close()
     
@@ -365,11 +366,11 @@ def get_current_user(token: str = Depends(oauth2_scheme)):
     return user[1]
 # 接口：标记复习完成（复习次数+1）
 @app.post("/api/review/{error_id}")
-def mark_reviewed(error_id: int):
+def mark_reviewed(error_id: int,current_user: str = Depends(get_current_user)):
     conn = sqlite3.connect(DB_PATH)
     cursor = conn.cursor()
     # 查询该错题是否存在
-    cursor.execute("SELECT review_count FROM errors WHERE id = ?", (error_id,))
+    cursor.execute("SELECT review_count FROM errors WHERE id = ? AND user_id = ?", (error_id, current_user))
     result = cursor.fetchone()
     
     if not result:
@@ -377,7 +378,7 @@ def mark_reviewed(error_id: int):
         return {"status": "error", "message": "未找到该错题"}
         
     # 复习次数 + 1
-    cursor.execute("UPDATE errors SET review_count = review_count + 1 WHERE id = ?", (error_id,))
+    cursor.execute("UPDATE errors SET review_count = review_count + 1 WHERE id = ? AND user_id = ?", (error_id, current_user))
     conn.commit()
     conn.close()
     
@@ -463,8 +464,8 @@ async def extract_formula_from_image(
         cursor = conn.cursor()
         now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         cursor.execute(
-            "INSERT INTO errors (text, subject, created_at, embedding) VALUES (?, ?, ?, ?)", 
-            (result_markdown, subject, now, embedding_str)
+            "INSERT INTO errors (user_id, text, subject, created_at, embedding) VALUES (?, ?, ?, ?, ?)",
+            (current_user, result_markdown, subject, now, embedding_str)
         )
         conn.commit()
         new_id = cursor.lastrowid
@@ -481,7 +482,8 @@ async def extract_formula_from_image(
 @app.post("/api/ocr")
 async def extract_text_from_image(
     file: UploadFile = File(...),
-    subject: str = "未分类" 
+    subject: str = "未分类" ,
+    current_user: str = Depends(get_current_user)  # 保留门禁
 ):
     # 1. 保存上传的图片
     file_path = UPLOAD_DIR / file.filename
@@ -509,8 +511,8 @@ async def extract_text_from_image(
     cursor = conn.cursor()
     now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     cursor.execute(
-        "INSERT INTO errors (text, subject, created_at, embedding) VALUES (?, ?, ?, ?)", 
-        (extracted_text, subject, now, embedding_str)
+        "INSERT INTO errors (user_id, text, subject, created_at, embedding) VALUES (?, ?, ?, ?, ?)",
+        (current_user, extracted_text, subject, now, embedding_str)
     )
     conn.commit()
     new_id = cursor.lastrowid
@@ -547,8 +549,8 @@ async def ocr_mixed_content(
         cursor = conn.cursor()
         now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         cursor.execute(
-            "INSERT INTO errors (text, subject, created_at, embedding) VALUES (?, ?, ?, ?)", 
-            (result_markdown, subject, now, embedding_str)
+            "INSERT INTO errors (user_id, text, subject, created_at, embedding) VALUES (?, ?, ?, ?, ?)",
+            (current_user, result_markdown, subject, now, embedding_str)
         )
         conn.commit()
         new_id = cursor.lastrowid
@@ -558,8 +560,8 @@ async def ocr_mixed_content(
     except Exception as e:
         return {"status": "error", "message": str(e)}
 # ================= 接口：一键导出错题集 =================
-@app.get("/api/export", response_class=HTMLResponse)
-def export_errors_html(excerpts: str = Query("")):
+@app.post("/api/export", response_class=HTMLResponse)
+def export_errors_html(excerpts: str = Query(""),current_user: str = Depends(get_current_user)):
     # 1. 解析前端传来的摘录
     decoded_excerpts = urllib.parse.unquote(excerpts)
 
@@ -576,7 +578,7 @@ def export_errors_html(excerpts: str = Query("")):
     # 2. 查询数据库
     conn = sqlite3.connect(DB_PATH)
     cursor = conn.cursor()
-    cursor.execute("SELECT * FROM errors ORDER BY created_at DESC")
+    cursor.execute("SELECT * FROM errors WHERE user_id = ? ORDER BY created_at DESC", (current_user,))
     rows = cursor.fetchall()
     conn.close()
 
@@ -598,6 +600,8 @@ def export_errors_html(excerpts: str = Query("")):
             .error-content { font-size: 16px; }
             .error-meta { font-size: 12px; color: #7f8c8d; margin-top: 10px; text-align: right; }
         </style>
+        <script src="https://polyfill.io/v3/polyfill.min.js?features=es6"></script>
+        <script id="MathJax-script" async src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-mml-chtml.js"></script>
     </head>
     <body>
         <h1>📚 我的智能错题本</h1>
@@ -623,6 +627,11 @@ def export_errors_html(excerpts: str = Query("")):
             # 👇 核心修复：如果字典里有这个ID，就打摘录；没有就打全部
             if str(err_id) in excerpt_dict:
                 short_reply = excerpt_dict[str(err_id)]
+            # 结束当前题目卡片
+            html_content += f"""
+                <div class="error-meta">录入时间: {created_at} | 已复习: {review_count} 次</div>
+            </div>
+            """
                 print(f"✅ 命中摘录！只打印：{short_reply}")
             else:
                 short_reply = ai_reply
@@ -667,10 +676,10 @@ class DoubtRequest(BaseModel):
 
 @app.post("/api/ask_ai")
 @limiter.limit("5/minute")  # ✨ 核心：同一个 IP 每分钟最多 5 次
-def ask_ai(request: Request, doubt_req: DoubtRequest): 
+def ask_ai(request: Request, doubt_req: DoubtRequest,current_user: str = Depends(get_current_user)): 
     conn = sqlite3.connect(DB_PATH)
     cursor = conn.cursor()
-    cursor.execute("SELECT text FROM errors WHERE id = ?", (doubt_req.error_id,))
+    cursor.execute("SELECT text FROM errors WHERE id = ? AND user_id = ?", (doubt_req.error_id, current_user))
     row = cursor.fetchone()
     if not row:
         conn.close()
@@ -705,10 +714,16 @@ def ask_ai(request: Request, doubt_req: DoubtRequest):
             fixed_text = parts[0].replace("【修复后原题】", "").strip()
             answer_text = parts[1].strip()
 
+            if fixed_text and len(fixed_text) > 5:
+                cursor.execute(
+                    "UPDATE errors SET text = ? WHERE id = ? AND user_id = ?", 
+                    (fixed_text, doubt_req.error_id,current_user)
+                )
+
         # 更新回数据库
         cursor.execute(
-            "UPDATE errors SET doubt = ?, ai_reply = ? WHERE id = ?", 
-            (doubt_req.doubt, answer_text, doubt_req.error_id)
+            "UPDATE errors SET doubt = ?, ai_reply = ? WHERE id = ? AND user_id = ?", 
+            (doubt_req.doubt, answer_text, doubt_req.error_id, current_user)
         )
         conn.commit()
         conn.close()
@@ -730,8 +745,8 @@ def ask_ai(request: Request, doubt_req: DoubtRequest):
 
         # 存数据库
         cursor.execute(
-            "UPDATE errors SET text = ?, ai_reply = ? WHERE id = ?", 
-            (fixed_text, answer_text, doubt_req.error_id)
+            "UPDATE errors SET text = ?, ai_reply = ? WHERE id = ? AND user_id = ?", 
+            (fixed_text, answer_text, doubt_req.error_id, current_user)
         )
         conn.commit()
         conn.close()
@@ -783,13 +798,13 @@ def ask_ai(request: Request, doubt_req: DoubtRequest):
 class UpdateErrorRequest(BaseModel):
     text: str
 
-@app.put("/api/errors/{error_id}")
+@app.put("/api/errors/{error_id}/update_text")
 def update_error(error_id: int, req: UpdateErrorRequest, current_user: str = Depends(get_current_user)):
     conn = sqlite3.connect(DB_PATH)
     cursor = conn.cursor()
     
     # 更新题目文本
-    cursor.execute("UPDATE errors SET text = ? WHERE id = ?", (req.text, error_id))
+    cursor.execute("UPDATE errors SET text = ? WHERE id = ? AND user_id = ?", (req.text, error_id, current_user))
     conn.commit()
     conn.close()
     
